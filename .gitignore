@@ -1,0 +1,6 @@
+# 生成データ（make_data.py で作り直せる。確定したものは ClearML Dataset へ）
+data/
+
+__pycache__/
+*.pyc
+.venv/
