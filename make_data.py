@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image
 
 SEED = 0
-N_BATCHES = 20
+N_BATCHES = 40
 N_LOAVES = 5
 FLOUR_G = 300.0
 
@@ -36,13 +36,14 @@ RANGES = {
 
 # 合格とみなす範囲。4項目すべてが範囲に入り、焦げていなければ合格。
 # 条件を一様乱数で振ったときに歩留まりが 7〜8 割になるよう、各項目の上下 4% を外す線にした。
+# 焼き色の上限側は BURNT_AT（焦げ）が先に効くので、PASS 側の上限は実質使われない。
 PASS = {
-    "rise_ratio": (1.47, 2.43),
-    "crust_hardness": (32.5, 79.0),
-    "crumb_softness": (29.5, 79.0),
-    "browning": (15.0, 90.0),
+    "rise_ratio": (1.41, 2.50),
+    "crust_hardness": (31.0, 81.0),
+    "crumb_softness": (27.0, 81.0),
+    "browning": (14.0, 95.0),
 }
-BURNT_AT = 92.0
+BURNT_AT = 88.0
 
 
 def bake(cond, rng):
@@ -58,30 +59,30 @@ def bake(cond, rng):
         * np.exp((ptemp - 28.5) / 7.0)
         * (2.0 / (1.0 + salt))
     )
-    proof *= rng.normal(1.0, 0.06)
+    proof *= rng.normal(1.0, 0.15)
 
     # 膨らみ。水分が多いほど伸びるが、発酵が進みすぎると潰れる
     water_f = 1.0 + (water - 67.5) / 90.0
     rise = 1.0 + 1.55 * np.tanh(1.15 * proof) * water_f
-    rise += rng.normal(0.0, 0.035)
+    rise += rng.normal(0.0, 0.085)
 
     # 焼き色。温度と時間で進む（メイラード反応のつもり）
     browning = 62.0 * ((btemp - 165.0) / 55.0) ** 1.15 * (bmin / 25.0) ** 0.75
-    browning += rng.normal(0.0, 2.2)
+    browning += rng.normal(0.0, 5.5)
     browning = float(np.clip(browning, 0.0, 100.0))
 
     # 外皮の硬さ。焼き色と焼成時間で硬くなり、水分で和らぐ
     crust = 34.0 + 0.42 * browning + 0.75 * (bmin - 25.0) - 1.15 * (water - 67.5)
-    crust += rng.normal(0.0, 2.0)
+    crust += rng.normal(0.0, 5.0)
 
     # 内側の柔らかさ。水分と膨らみで柔らかく、焼きすぎで失われる
     soft = 52.0 + 1.9 * (water - 67.5) + 21.0 * (rise - 1.95) - 0.38 * (browning - 55.0)
-    soft += rng.normal(0.0, 2.3)
+    soft += rng.normal(0.0, 5.5)
 
     # 重量。生地を等分し、焼成で水分が飛んだぶん減る
     dough = FLOUR_G * (1.0 + (water + salt + yeast) / 100.0) / N_LOAVES
     loss = 0.085 + 0.0016 * (bmin - 25.0) + 0.00045 * (btemp - 210.0)
-    weight = dough * (1.0 - loss) * rng.normal(1.0, 0.012)
+    weight = dough * (1.0 - loss) * rng.normal(1.0, 0.025)
 
     is_burnt = browning >= BURNT_AT
     q = {
@@ -97,57 +98,95 @@ def bake(cond, rng):
     return q
 
 
-def cross_image(q, rng, path):
-    """断面画像。気泡の数と大きさが膨らみ、外周の色と厚みが外皮を表す。"""
-    n = 192
+def _loaf_mask(n, rise):
+    """丸パンの形。底は平らで、上は膨らみに応じたドームになる。"""
     yy, xx = np.mgrid[0:n, 0:n]
-    r = np.hypot(xx - n / 2, yy - n / 2) / (n / 2)
+    base = 0.82 * n                        # 底の高さ
+    rx = 0.40 * n                          # 横幅は焼き型で決まるので固定
+    ry = (0.24 + 0.15 * (rise - 1.4)) * n  # 高さは膨らみ次第
+    X = (xx - n / 2) / rx
+    Y = (base - yy) / ry
+    inside = (np.abs(X) ** 2.3 + np.clip(Y, 0, None) ** 2.6 <= 1.0) & (Y >= 0)
+    return inside, X, Y
 
-    crumb = 232 - 0.55 * q["crumb_softness"]  # 柔らかいほど白っぽい
-    img = np.full((n, n), crumb, dtype=float)
 
-    # 気泡。膨らみが大きいほど多く、大きくなる
-    n_bubble = int(28 + 62 * (q["rise_ratio"] - 1.4))
-    size = 2.4 + 3.6 * (q["rise_ratio"] - 1.4)
+def cross_image(q, rng, path):
+    """断面画像。高さが膨らみ、外皮の色と厚みが焼き色と硬さ、気泡が内側を表す。"""
+    n = 192
+    inside, X, Y = _loaf_mask(n, q["rise_ratio"])
+    yy, xx = np.mgrid[0:n, 0:n]
+
+    img = np.full((n, n, 3), 255.0)
+
+    # 中身。柔らかいほど白く、詰まっているほど黄色く沈む
+    t = np.clip(q["crumb_softness"] / 100.0, 0, 1)
+    crumb = np.array([214 + 24 * t, 198 + 26 * t, 166 + 28 * t])
+    img[inside] = crumb
+
+    # 気泡。膨らみが大きいほど多く、大きくなる。外皮際は細かい
+    n_bubble = int(30 + 70 * (q["rise_ratio"] - 1.4))
+    size = min(2.2 + 2.6 * (q["rise_ratio"] - 1.4), 5.2)
+    ys, xs = np.nonzero(inside)
     for _ in range(max(n_bubble, 0)):
-        cy, cx = rng.uniform(0.18, 0.82, 2) * n
-        rad = max(rng.normal(size, size * 0.4), 1.0)
-        img[np.hypot(xx - cx, yy - cy) < rad] = crumb - 55
+        k = rng.integers(len(ys))
+        cy, cx = ys[k], xs[k]
+        edge = min(1.0, np.hypot(X[cy, cx], Y[cy, cx]))
+        rad = max(rng.normal(size, size * 0.35) * (1.1 - 0.55 * edge), 1.0)
+        img[inside & (np.hypot(xx - cx, yy - cy) < rad)] = crumb * 0.80
 
     # 外皮。焼き色が濃いほど暗く、硬いほど厚い
-    thick = 0.055 + 0.0022 * q["crust_hardness"]
-    img[r > 1.0 - thick] = 190 - 1.55 * q["browning"]
-    img[r > 1.0] = 255
+    b = np.clip(q["browning"] / 100.0, 0, 1)
+    crust = np.array([228 - 150 * b, 180 - 140 * b, 128 - 110 * b])
+    crust_px = int(3 + 0.055 * q["crust_hardness"])
+    shrunk, _, _ = _loaf_mask(n - 2 * crust_px, q["rise_ratio"])
+    pad = np.zeros((n, n), dtype=bool)
+    pad[2 * crust_px:, crust_px:n - crust_px] = shrunk
+    img[inside & ~pad] = crust
 
-    img += rng.normal(0, 4, img.shape)
+    # クープ。上面の切り込みが膨らみのぶん開く
+    notch = np.abs(xx - n / 2 - 0.35 * (yy - 0.42 * n)) < 1.5 + 4 * (q["rise_ratio"] - 1.4)
+    img[inside & notch & (Y > 0.55)] = crust
+
+    img[inside] += rng.normal(0, 4, img.shape)[inside]
     Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(path)
 
 
 def browning_image(q, rng, path):
-    """焼き色の分布画像。中心から外周に向かって濃くなる。焦げは黒い斑点で出す。"""
+    """焼き色の分布画像。上から見た図。外周とクープの縁が先に色づく。"""
     n = 192
     yy, xx = np.mgrid[0:n, 0:n]
-    r = np.hypot(xx - n / 2, yy - n / 2) / (n / 2)
+    X = (xx - n / 2) / (0.40 * n)
+    Y = (yy - n / 2) / (0.36 * n)
+    r = np.hypot(X, Y)
+    inside = r <= 1.0
 
     level = q["browning"] / 100.0
-    v = np.clip(level * (0.55 + 0.75 * r), 0, 1.35)
-    v += rng.normal(0, 0.03, v.shape)
+    v = level * (0.5 + 0.8 * r)
+
+    # クープ2本。縁が立って濃くなり、開いた内側は淡い
+    for off in (-0.28, 0.28):
+        d = np.abs(X * 0.72 + Y * 0.69 - off)
+        v[d < 0.055] -= 0.22 * level
+        v[(d >= 0.055) & (d < 0.10)] += 0.30 * level
+
+    v += rng.normal(0, 0.035, v.shape)
 
     if q["is_burnt"]:
         for _ in range(rng.integers(3, 9)):
-            cy, cx = rng.uniform(0.25, 0.75, 2) * n
-            v[np.hypot(xx - cx, yy - cy) < rng.uniform(6, 16)] += 0.45
+            cy, cx = rng.uniform(0.3, 0.7, 2) * n
+            d = np.hypot(xx - cx, yy - cy) / rng.uniform(8, 18)
+            v += 0.5 * np.exp(-(d ** 2))
 
     v = np.clip(v, 0, 1.4)
-    rgb = np.stack(
-        [250 - 150 * v, 225 - 190 * v, 190 - 185 * v], axis=-1  # 白 → こげ茶
-    )
-    rgb[r > 1.0] = 255
+    rgb = np.stack([250 - 150 * v, 228 - 192 * v, 195 - 188 * v], axis=-1)
+    rgb[~inside] = 255
     Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(path)
 
 
 def main():
+    # 品質と画像で乱数を分ける。描画を変えてもデータが変わらないようにするため
     rng = np.random.default_rng(SEED)
+    img_rng = np.random.default_rng(SEED + 1000)
     IMG.mkdir(parents=True, exist_ok=True)
 
     batches, loaves = [], []
@@ -163,8 +202,8 @@ def main():
 
             cross = IMG / f"{loaf_id}_cross.png"
             brown = IMG / f"{loaf_id}_browning.png"
-            cross_image(q, rng, cross)
-            browning_image(q, rng, brown)
+            cross_image(q, img_rng, cross)
+            browning_image(q, img_rng, brown)
 
             loaves.append(
                 {
