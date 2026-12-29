@@ -4,3 +4,6 @@ data/
 __pycache__/
 *.pyc
 .venv/
+
+# 学習の出力（ClearML 側に上がる）
+model.pkl
